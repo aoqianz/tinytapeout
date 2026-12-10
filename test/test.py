@@ -1,6 +1,6 @@
 import cocotb
 from cocotb.clock import Clock
-from cocotb.triggers import ClockCycles
+from cocotb.triggers import ClockCycles, FallingEdge
 
 import os
 import glob
@@ -8,7 +8,7 @@ import itertools
 from PIL import Image, ImageChops
 
 
-@cocotb.test()
+@cocotb.test(skip=not os.path.isfile("reference/frame0.png"))
 async def test_project(dut):
 
     # Set clock period to 40 ns (25 MHz)
@@ -113,7 +113,7 @@ async def test_project(dut):
         frame.save(f"output/frame{i}.png")
 
 
-@cocotb.test()
+@cocotb.test(skip=not os.path.isfile("reference/frame0.png"))
 async def compare_reference(dut):
 
     for img in glob.glob("output/frame*.png"):
@@ -125,3 +125,32 @@ async def compare_reference(dut):
         if diff.getbbox() is not None:
             diff.save(f"output/diff_{basename}")
             assert False, f"Rendered {basename} differs from reference image"
+
+
+@cocotb.test()
+async def test_tiled_character(dut):
+    """Check the tiled white sprite and VGA line timing at the output pins."""
+    dut.ena.value = 1
+    dut.ui_in.value = 1  # Bit 0 selects tiling; bit 1 low selects white.
+    dut.uio_in.value = 0
+    dut.rst_n.value = 0
+    cocotb.start_soon(Clock(dut.clk, 40, unit="ns").start())
+    await ClockCycles(dut.clk, 10)
+    await FallingEdge(dut.clk)
+    dut.rst_n.value = 1
+
+    for line in range(2):
+        pixels = []
+        for x in range(800):
+            await FallingEdge(dut.clk)
+            out = int(dut.uo_out.value)
+            assert (out >> 7) == int(not 656 <= x < 752), (line, x, "hsync")
+            assert out & 0x08, (line, x, "vsync")
+            color = out & 0x77
+            if x < 640:
+                pixels.append(color)
+            else:
+                assert color == 0, (line, x, "blanking")
+
+        assert set(pixels) == {0, 0x77}, "Expected both white and black pixels"
+        assert pixels == pixels[:128] * 5, "The character should repeat every 128 pixels"
