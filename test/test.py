@@ -139,6 +139,17 @@ async def test_tiled_character(dut):
     await FallingEdge(dut.clk)
     dut.rst_n.value = 1
 
+    # Align to the first visible pixel of the next line using the output sync.
+    for _ in range(800):
+        await FallingEdge(dut.clk)
+        if not (int(dut.uo_out.value) & 0x80):
+            break
+    else:
+        raise AssertionError("No horizontal sync pulse within one scanline")
+    # The sync pulse starts at x=656. Advance to x=799 before sampling x=0.
+    await ClockCycles(dut.clk, 143)
+    await FallingEdge(dut.clk)
+
     for line in range(2):
         pixels = []
         for x in range(800):
