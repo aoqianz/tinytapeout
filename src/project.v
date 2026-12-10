@@ -1,12 +1,16 @@
 /*
- * Hypnotic concentric rings effect
- * ui_in[0] = speed (0=slow, 1=fast)
- * ui_in[1] = direction (0=outward, 1=inward)
- *
+ * Copyright (c) 2024 Tiny Tapeout LTD
  * SPDX-License-Identifier: Apache-2.0
+ * Author: Uri Shaked
  */
 
 `default_nettype none
+
+parameter LOGO_SIZE = 128;  // Size of the logo in pixels
+parameter DISPLAY_WIDTH = 640;  // VGA display width
+parameter DISPLAY_HEIGHT = 480;  // VGA display height
+
+`define COLOR_WHITE 3'd7
 
 module tt_um_vga_example (
     input  wire [7:0] ui_in,    // Dedicated inputs
@@ -14,80 +18,120 @@ module tt_um_vga_example (
     input  wire [7:0] uio_in,   // IOs: Input path
     output wire [7:0] uio_out,  // IOs: Output path
     output wire [7:0] uio_oe,   // IOs: Enable path (active high: 0=input, 1=output)
-    input  wire       ena,      // always 1 when the design is powered
+    input  wire       ena,      // always 1 when the design is powered, so you can ignore it
     input  wire       clk,      // clock
     input  wire       rst_n     // reset_n - low to reset
 );
 
-    // VGA signals from sync generator
-    wire hsync, vsync, display_on;
-    wire [9:0] hpos, vpos;
+  // VGA signals
+  wire hsync;
+  wire vsync;
+  reg [1:0] R;
+  reg [1:0] G;
+  reg [1:0] B;
+  wire video_active;
+  wire [9:0] pix_x;
+  wire [9:0] pix_y;
 
-    // Instantiate the sync generator
-    hvsync_generator hvsync_gen (
-        .clk(clk),
-        .reset(~rst_n),
-        .hsync(hsync),
-        .vsync(vsync),
-        .display_on(display_on),
-        .hpos(hpos),
-        .vpos(vpos)
-    );
+  // Configuration
+  wire cfg_tile = ui_in[0];
+  wire cfg_color = ui_in[1];
 
-    // Frame counter for animation
-    reg [9:0] frame;
+  // TinyVGA PMOD
+  assign uo_out  = {hsync, B[0], G[0], R[0], vsync, B[1], G[1], R[1]};
 
-    // Control inputs
-    wire speed = ui_in[0];      // 0=slow, 1=fast
-    wire direction = ui_in[1];  // 0=outward, 1=inward
+  // Unused outputs assigned to 0.
+  assign uio_out = 0;
+  assign uio_oe  = 0;
 
-    // Centered coordinates (signed)
-    wire signed [10:0] cx = $signed({1'b0, hpos}) - 11'sd320;
-    wire signed [10:0] cy = $signed({1'b0, vpos}) - 11'sd240;
+  // Suppress unused signals warning
+  wire _unused_ok = &{ena, ui_in[7:1], uio_in};
 
-    // Absolute values
-    wire [9:0] abs_x = cx[10] ? (~cx[9:0] + 1'b1) : cx[9:0];
-    wire [9:0] abs_y = cy[10] ? (~cy[9:0] + 1'b1) : cy[9:0];
+  reg [9:0] prev_y;
 
-    // Distance approximation (max + min/2)
-    wire [9:0] max_d = (abs_x > abs_y) ? abs_x : abs_y;
-    wire [9:0] min_d = (abs_x < abs_y) ? abs_x : abs_y;
-    wire [9:0] radius = max_d + {1'b0, min_d[9:1]};
+  hvsync_generator vga_sync_gen (
+      .clk(clk),
+      .reset(~rst_n),
+      .hsync(hsync),
+      .vsync(vsync),
+      .display_on(video_active),
+      .hpos(pix_x),
+      .vpos(pix_y)
+  );
 
-    // Animated radius for concentric rings with direction control
-    wire [7:0] anim_offset = frame[6:0] + frame[6:0];
-    wire [7:0] anim_radius = direction ? (radius[7:0] - anim_offset) : (radius[7:0] + anim_offset);
+  reg [9:0] logo_left;
+  reg [9:0] logo_top;
+  reg dir_x;
+  reg dir_y;
 
-    // Final color outputs (hypnotic concentric rings)
-    wire [1:0] r_out = anim_radius[5:4] & {2{display_on}};
-    wire [1:0] g_out = anim_radius[6:5] & {2{display_on}};
-    wire [1:0] b_out = anim_radius[7:6] & {2{display_on}};
+  wire pixel_value;
+  reg [2:0] color_index;
+  wire [5:0] color;
 
-    // VGA output mapping (RGB222 on Tiny VGA PMOD)
-    assign uo_out[0] = r_out[1];  // R1
-    assign uo_out[4] = r_out[0];  // R0
-    assign uo_out[1] = g_out[1];  // G1
-    assign uo_out[5] = g_out[0];  // G0
-    assign uo_out[2] = b_out[1];  // B1
-    assign uo_out[6] = b_out[0];  // B0
-    assign uo_out[3] = vsync;    // VSYNC
-    assign uo_out[7] = hsync;    // HSYNC
+  wire [9:0] x = pix_x - logo_left;
+  wire [9:0] y = pix_y - logo_top;
+  wire logo_pixels = cfg_tile || (x[9:7] == 0 && y[9:7] == 0);
 
-    // Bidirectional pins unused
-    assign uio_out = 8'b0;
-    assign uio_oe  = 8'b0;
+  bitmap_rom rom1 (
+      .x(x[6:0]),
+      .y(y[6:0]),
+      .pixel(pixel_value)
+  );
 
-    // Frame counter for animation with variable speed
-    always @(posedge clk or negedge rst_n) begin
-        if (!rst_n) begin
-            frame <= 0;
-        end else begin
-            if (hpos == 0 && vpos == 0)
-                frame <= frame + (speed ? 10'd2 : 10'd1);
-        end
+  palette palette_inst (
+      .color_index(cfg_color ? color_index : `COLOR_WHITE),
+      .rrggbb(color)
+  );
+
+  // RGB output logic
+  always @(posedge clk) begin
+    if (~rst_n) begin
+      R <= 0;
+      G <= 0;
+      B <= 0;
+    end else begin
+      R <= 0;
+      G <= 0;
+      B <= 0;
+      if (video_active && logo_pixels) begin
+        R <= pixel_value ? color[5:4] : 0;
+        G <= pixel_value ? color[3:2] : 0;
+        B <= pixel_value ? color[1:0] : 0;
+      end
     end
+  end
 
-    // Unused inputs
-    wire _unused = &{ena, uio_in, ui_in[7:2], radius[9:8], frame[9:7], min_d[0], anim_radius[3:0], 1'b0};
+  // Bouncing logic
+  always @(posedge clk) begin
+    if (~rst_n) begin
+      logo_left <= 200;
+      logo_top <= 200;
+      dir_y <= 0;
+      dir_x <= 1;
+      color_index <= 0;
+    end else begin
+      prev_y <= pix_y;
+      if (pix_y == 0 && prev_y != pix_y) begin
+        logo_left <= logo_left + (dir_x ? 1 : -1);
+        logo_top  <= logo_top + (dir_y ? 1 : -1);
+        if (logo_left - 1 == 0 && !dir_x) begin
+          dir_x <= 1;
+          color_index <= color_index + 1;
+        end
+        if (logo_left + 1 == DISPLAY_WIDTH - LOGO_SIZE && dir_x) begin
+          dir_x <= 0;
+          color_index <= color_index + 1;
+        end
+        if (logo_top - 1 == 0 && !dir_y) begin
+          dir_y <= 1;
+          color_index <= color_index + 1;
+        end
+        if (logo_top + 1 == DISPLAY_HEIGHT - LOGO_SIZE && dir_y) begin
+          dir_y <= 0;
+          color_index <= color_index + 1;
+        end
+      end
+    end
+  end
 
 endmodule
