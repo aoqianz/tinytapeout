@@ -29,6 +29,8 @@ module tt_um_aoqianz_vga_character (
   reg [1:0] R;
   reg [1:0] G;
   reg [1:0] B;
+  reg hsync_out;
+  reg vsync_out;
   wire video_active;
   wire [9:0] pix_x;
   wire [9:0] pix_y;
@@ -38,7 +40,7 @@ module tt_um_aoqianz_vga_character (
   wire cfg_color = ui_in[1];
 
   // TinyVGA PMOD
-  assign uo_out  = {hsync, B[0], G[0], R[0], vsync, B[1], G[1], R[1]};
+  assign uo_out  = {hsync_out, B[0], G[0], R[0], vsync_out, B[1], G[1], R[1]};
 
   // Unused outputs assigned to 0.
   assign uio_out = 0;
@@ -47,7 +49,7 @@ module tt_um_aoqianz_vga_character (
   // Suppress unused signals warning
   wire _unused_ok = &{ena, ui_in[7:1], uio_in};
 
-  reg [9:0] prev_y;
+  reg prev_y_nonzero;
 
   hvsync_generator vga_sync_gen (
       .clk(clk),
@@ -72,9 +74,31 @@ module tt_um_aoqianz_vga_character (
   wire [9:0] y = pix_y - logo_top;
   wire logo_pixels = cfg_tile || (x[9:7] == 0 && y[9:7] == 0);
 
+  // Pipeline the sprite address before its ROM lookup. Keep the pixel's
+  // visibility, foreground color, and VGA sync aligned with the lookup.
+  reg [6:0] sprite_x;
+  reg [6:0] sprite_y;
+  reg draw_pixel;
+  reg [5:0] foreground;
+
+  always @(posedge clk) begin
+    sprite_x <= x[6:0];
+    sprite_y <= y[6:0];
+    foreground <= color;
+    if (~rst_n) begin
+      draw_pixel <= 0;
+      hsync_out <= 1;
+      vsync_out <= 1;
+    end else begin
+      draw_pixel <= video_active && logo_pixels;
+      hsync_out <= hsync;
+      vsync_out <= vsync;
+    end
+  end
+
   bitmap_rom rom1 (
-      .x(x[6:0]),
-      .y(y[6:0]),
+      .x(sprite_x),
+      .y(sprite_y),
       .pixel(pixel_value)
   );
 
@@ -93,10 +117,10 @@ module tt_um_aoqianz_vga_character (
       R <= 0;
       G <= 0;
       B <= 0;
-      if (video_active && logo_pixels) begin
-        R <= pixel_value ? color[5:4] : 0;
-        G <= pixel_value ? color[3:2] : 0;
-        B <= pixel_value ? color[1:0] : 0;
+      if (draw_pixel) begin
+        R <= pixel_value ? foreground[5:4] : 0;
+        G <= pixel_value ? foreground[3:2] : 0;
+        B <= pixel_value ? foreground[1:0] : 0;
       end
     end
   end
@@ -104,15 +128,15 @@ module tt_um_aoqianz_vga_character (
   // Bouncing logic
   always @(posedge clk) begin
     if (~rst_n) begin
-      prev_y <= 0;
+      prev_y_nonzero <= 0;
       logo_left <= 200;
       logo_top <= 200;
       dir_y <= 0;
       dir_x <= 1;
       color_index <= 0;
     end else begin
-      prev_y <= pix_y;
-      if (pix_y == 0 && prev_y != pix_y) begin
+      prev_y_nonzero <= (pix_y != 0);
+      if (pix_y == 0 && prev_y_nonzero) begin
         logo_left <= logo_left + (dir_x ? 1 : -1);
         logo_top  <= logo_top + (dir_y ? 1 : -1);
         if (logo_left - 1 == 0 && !dir_x) begin
